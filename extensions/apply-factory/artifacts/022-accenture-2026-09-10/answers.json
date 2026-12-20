@@ -1,0 +1,14 @@
+{
+  "report_q1": {
+    "question": "What is your expected CTC?",
+    "answer": "Negotiable based on role",
+    "confidence": 0.7,
+    "source": "report"
+  },
+  "report_q2": {
+    "question": "How many years of experience in Java?",
+    "answer": "2 years",
+    "confidence": 0.7,
+    "source": "report"
+  }
+}

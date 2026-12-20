@@ -213,7 +213,7 @@ async function scrapeCutshort(page, query, location, maxPages, verbose) {
 
   // Cutshort SPA never reaches networkidle (persistent background polling).
   // Use domcontentloaded + explicit pause instead.
-  await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+  await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 90_000 });
   await page.waitForTimeout(4_000); // let React hydrate
 
   let pageNum = 1;
@@ -337,10 +337,28 @@ async function main() {
 
   // Run one search per keyword and merge raw results before deduping.
   const allRaw = [];
+  let activePage = page;
   try {
     for (const kw of keywords) {
       if (opts.verbose) console.log(`  [cutshort] keyword: "${kw}"`);
-      const kwJobs = await scrapeCutshort(page, kw, searchLocation, opts.pages, opts.verbose);
+      let kwJobs;
+      try {
+        kwJobs = await scrapeCutshort(activePage, kw, searchLocation, opts.pages, opts.verbose);
+      } catch (err) {
+        if (err.message && err.message.includes('Timeout')) {
+          console.warn(`  [cutshort] ⚠️  timeout on "${kw}" — retrying with fresh page…`);
+          await activePage.close().catch(() => {});
+          activePage = await context.newPage();
+          try {
+            kwJobs = await scrapeCutshort(activePage, kw, searchLocation, opts.pages, opts.verbose);
+          } catch (retryErr) {
+            console.warn(`  [cutshort] ✗  skipping "${kw}" after retry timeout: ${retryErr.message}`);
+            kwJobs = [];
+          }
+        } else {
+          throw err;
+        }
+      }
       allRaw.push(...kwJobs);
       if (opts.verbose) console.log(`    → ${kwJobs.length} raw (${allRaw.length} merged so far)`);
     }

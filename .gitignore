@@ -208,3 +208,5 @@ data/intake-state.json
 # which is a later pattern and therefore wins.
 applications.md
 follow-ups.md
+
+/reports

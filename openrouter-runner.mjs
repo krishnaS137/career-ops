@@ -211,7 +211,7 @@ export function buildCachedSystemMessage(systemPrompt) {
 // ---------------------------------------------------------------------------
 // OpenRouter API call — automatic model rotation with fallback
 // ---------------------------------------------------------------------------
-async function callOpenRouter(systemPrompt, userMessage) {
+export async function callOpenRouter(systemPrompt, userMessage) {
   const key = process.env.OPENROUTER_API_KEY;
   if (!key) {
     throw new Error(

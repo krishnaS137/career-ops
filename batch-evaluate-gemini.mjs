@@ -28,6 +28,9 @@ try {
 
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { isMainModule } from './lib/is-main-module.mjs';
+import { callOpenRouter } from './openrouter-runner.mjs';
+import { extractExperience, shouldExclude, recordExperienceExcluded } from './lib/experience-filter.mjs';
+import { fetchJdViaKnownApi } from './browser-extract.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const DATA_ROOT = getCareerOpsRoot();
@@ -60,12 +63,15 @@ function readSpendTier() {
 }
 
 function spendTierToModel(tier) {
+  // If explicitly set in .env, respect that above all else for standard tier
+  const envModel = process.env.GEMINI_MODEL;
+  
   switch (tier) {
-    case 'economy': return 'gemini-2.5-flash-lite';
+    case 'economy': return 'gemini-3.5-flash-lite';
     case 'premium': return 'gemini-2.5-pro';
     case 'standard':
     default:
-      return 'gemini-2.5-flash';
+      return envModel || 'gemini-3.6-flash';
   }
 }
 
@@ -112,6 +118,55 @@ function normalizedTrackerScore(value) {
   const clean = tsvSafe(value);
   if (!clean || clean === '?' || /n\/?a/i.test(clean) || isNaN(parseFloat(clean))) return 'N/A';
   return /\/5$/i.test(clean) ? clean : parseFloat(clean) + '/5';
+}
+
+/**
+ * validateReportSchema — PRD Action C schema-validation gate.
+ *
+ * Inspects raw model output BEFORE it is written to disk.
+ * Returns { ok: true } on pass, or { ok: false, reason: string } on fail.
+ *
+ * Catches:
+ *   - Truncated / near-empty outputs
+ *   - Missing required evaluation blocks (A through G)
+ *   - Leaked tool-call syntax (the exact failure class from reports 022–033)
+ *   - Moderation-classifier verdicts landing in report body
+ */
+function validateReportSchema(text) {
+  if (!text || text.trim().length < 500) {
+    return { ok: false, reason: 'Output too short (< 500 chars) — likely truncated or empty' };
+  }
+
+  // Each required block can appear as "## A.", "**A.**", "## A)", "## Block A", or simply "## Role Summary"
+  const REQUIRED_BLOCKS = [
+    { label: 'Block A (Role Summary)',   pattern: /#{1,3}\s*\*{0,2}\s*([Bb]lock\s+A\b|A[.)]?\s*|Role\s+Summary)/i },
+    { label: 'Block B (CV Match)',       pattern: /#{1,3}\s*\*{0,2}\s*([Bb]lock\s+B\b|B[.)]?\s*|Match\s+with\s+CV)/i },
+    { label: 'Block G (Legitimacy)',     pattern: /#{1,3}\s*\*{0,2}\s*([Bb]lock\s+G\b|G[.)]?\s*|Posting\s+Legitimacy)/i },
+  ];
+
+  for (const { label, pattern } of REQUIRED_BLOCKS) {
+    if (!pattern.test(text)) {
+      return { ok: false, reason: `Missing required section: ${label}` };
+    }
+  }
+
+  // Leaked tool-call syntax — exact failure class from the 12 corrupted reports
+  const FORBIDDEN_PATTERNS = [
+    { label: 'leaked tool_use block',        pattern: /\btool_use\b/ },
+    { label: 'leaked tool_result block',     pattern: /\btool_result\b/ },
+    { label: 'leaked <antml_function_calls> tag',      pattern: /<antml_function_calls>/i },
+    { label: 'leaked </antml_function_calls> tag',     pattern: /<\/antml_function_calls>/i },
+    { label: 'moderation classifier output', pattern: /i (cannot|am unable to|can't) (assist|help|process|evaluate).*job/im },
+    { label: 'content policy verdict',       pattern: /violates? (my |our )?(usage |content )?policy/im },
+  ];
+
+  for (const { label, pattern } of FORBIDDEN_PATTERNS) {
+    if (pattern.test(text)) {
+      return { ok: false, reason: `Forbidden pattern detected: ${label}` };
+    }
+  }
+
+  return { ok: true };
 }
 
 let systemPromptTemplate;
@@ -174,7 +229,20 @@ async function scrapeUrl(browser, url) {
   if (rejected) {
     throw new Error(`Invalid or blocked URL: ${rejected.reason}`);
   }
-  
+
+  // --- API-first path (Workday / Greenhouse / Lever / Ashby) ---
+  // Bypasses Cloudflare entirely by talking directly to the ATS's own JSON
+  // endpoint — the same one fetch-jd.mjs and browser-extract.mjs use.
+  // Returns clean JD text instantly; no browser, no bot-detection risk.
+  try {
+    const apiResult = await fetchJdViaKnownApi(url, 20_000, 15_000);
+    if (apiResult && apiResult.text && apiResult.text.trim().length >= 100) {
+      const header = apiResult.title ? `${apiResult.title}\n\n` : '';
+      return header + apiResult.text.trim();
+    }
+  } catch { /* not a known ATS — fall through to browser */ }
+
+  // --- Playwright browser fallback (custom job boards) ---
   const page = await browser.newPage();
   try {
     await page.route('**/*', (route) => {
@@ -220,7 +288,16 @@ async function evaluateWithRetry(jdText, retries = 5) {
       console.error(`⚠️ API Error (attempt ${attempt}/${retries}): ${err.message}`);
       const status = err?.status ?? err?.response?.status;
       const retryable = status === 429 || status === 503;
-      if (attempt >= retries || !retryable) throw err; // outdate-bot
+      if (attempt >= retries || !retryable) {
+        console.warn(`\n⚠️ Gemini failed permanently (${err.message}). Falling back to OpenRouter...`);
+        try {
+          // OpenRouter fallback
+          const fallbackResult = await callOpenRouter(systemPromptTemplate, `Evaluate this job listing:\n\n${jdText}`);
+          return fallbackResult.content;
+        } catch (orErr) {
+          throw new Error(`Both Gemini and OpenRouter fallback failed. OR Error: ${orErr.message}`);
+        }
+      }
       console.log(`⏳ Waiting ${delay/1000}s before retry...`);
       await new Promise(r => setTimeout(r, delay));
       delay *= 2; // Exponential backoff
@@ -247,7 +324,51 @@ export async function processOffer(browser, line, idx, _evaluate = evaluateWithR
     }
 
     console.log(`🧠 Calling Gemini (${modelName})...`);
+
+    // --- PRD Action K / Section 6.9: Experience gate ---
+    // Run BEFORE calling Gemini. Checks the already-scraped JD text for
+    // experience requirements using 3-tier logic (fresher signal → regex →
+    // local Ollama fallback). If the role requires more than the configured
+    // threshold (profile.yml → experience_filter.max_years, default 1),
+    // the job is logged to data/experience-excluded.md and skipped.
+    // Ollama offline or inconclusive → PASS (conservative, never block).
+    try {
+      const expCheck = await extractExperience(jdText, url);
+      if (shouldExclude(expCheck)) {
+        const note = `${expCheck.minYears}+ YoE required (${expCheck.source}): ${expCheck.reason.slice(0, 80)}`;
+        console.log(`⏭️  Experience gate: EXCLUDED — ${note}`);
+        recordExperienceExcluded({ url, company: companyHint, role: titleHint, minYears: expCheck.minYears, reason: expCheck.reason, source: expCheck.source });
+        // Mark checked in pipeline.md with exclusion reason so it isn't retried
+        const newLine = line.replace(/- \[\s*\]/, '- [x]') + ` | [EXCLUDED: ${note}]`;
+        return { line: newLine, processed: true };
+      } else if (expCheck.source !== 'ollama-offline') {
+        console.log(`✅ Experience gate: PASS (${expCheck.source}, ${expCheck.minYears} YoE detected)`);
+      }
+    } catch (expErr) {
+      // Never block evaluation on filter errors
+      console.warn(`⚠️  Experience filter error (non-fatal): ${expErr.message}`);
+    }
+
+    console.log(`🧠 Calling Gemini (${modelName})...`);
+
     const evaluationText = await _evaluate(`URL: ${url}\n\n${jdText}`);
+
+    // --- PRD Action C: Schema-validation gate ---
+    // Validate BEFORE writing anything to disk. If the model output is
+    // malformed (missing blocks, leaked tool syntax, moderation verdict),
+    // reject it, dump the raw output for inspection, and leave the
+    // pipeline.md line unchecked so it can be retried.
+    const validation = validateReportSchema(evaluationText);
+    if (!validation.ok) {
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      const dumpPath = join(PATHS.reports, `REJECTED-${ts}.txt`);
+      mkdirSync(PATHS.reports, { recursive: true });
+      writeFileSync(dumpPath, `REJECTED — ${validation.reason}\nURL: ${url}\n\n${evaluationText}`, 'utf-8');
+      console.error(`🚫 Schema validation FAILED for ${url}`);
+      console.error(`   Reason: ${validation.reason}`);
+      console.error(`   Raw output dumped to: ${dumpPath}`);
+      return { line, processed: false };
+    }
 
     // Parse output
     const summaryMatch = evaluationText.match(/---SCORE_SUMMARY---\s*([\s\S]*?)---END_SUMMARY---/);

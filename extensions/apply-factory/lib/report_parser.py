@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 
-SECTION_G_HEADING = re.compile(
-    r"^#{1,3}\s*(section\s+g|g\.|g\s*[—\-:]|application\s+responses)",
+SECTION_ANSWERS_HEADING = re.compile(
+    r"^#{1,3}\s*(section\s+h|h\.|h\s*[—\-):]|draft\s+application\s+answers|application\s+(responses|answers))",
     re.IGNORECASE | re.MULTILINE,
 )
 # Only H1 or H2 delimits a new top-level section. Question headings use H3/H4.
@@ -36,10 +36,10 @@ class ReportAnswer(NamedTuple):
 
 
 def parse_section_g(report_path: str) -> list[ReportAnswer]:
-    """Parse Section G from a career-ops report. Returns list of answers."""
-    text = Path(report_path).read_text()
+    """Parse Application Answers from a career-ops report. Returns list of answers."""
+    text = Path(report_path).read_text(encoding="utf-8")
 
-    m = SECTION_G_HEADING.search(text)
+    m = SECTION_ANSWERS_HEADING.search(text)
     if not m:
         return []
 
@@ -88,8 +88,8 @@ def rewrite_section_g(report_path: str, answers: list[ReportAnswer]) -> None:
     Overwrite Section G in the report with the given answers.
     Used by the learner after ingesting a snapshot.
     """
-    text = Path(report_path).read_text()
-    m = SECTION_G_HEADING.search(text)
+    text = Path(report_path).read_text(encoding="utf-8")
+    m = SECTION_ANSWERS_HEADING.search(text)
     if not m:
         # No Section G yet — append one
         text = text.rstrip() + "\n\n## Section G — Application Responses\n\n"
